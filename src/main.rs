@@ -1506,7 +1506,12 @@ async fn load_records(state: &AppState) -> Result<(), Box<dyn std::error::Error>
                 }
             } else {
                 record.pid = None;
-                record.status = ProcessStatus::Exited;
+                // On-demand servers stay "running" (standby) while waiting for a player
+                record.status = if record.on_demand && record.status != ProcessStatus::Stopped {
+                    ProcessStatus::Running
+                } else {
+                    ProcessStatus::Exited
+                };
             }
         }
     }
@@ -1580,7 +1585,12 @@ async fn reconcile(state: &AppState) -> Result<(), String> {
         if let Some(pid) = record.pid {
             if !process_is_alive(pid) {
                 record.pid = None;
-                record.status = ProcessStatus::Exited;
+                // On-demand servers stay "running" (standby) while waiting for a player
+                record.status = if record.on_demand && record.status != ProcessStatus::Stopped {
+                    ProcessStatus::Running
+                } else {
+                    ProcessStatus::Exited
+                };
                 record.updated_at = now();
                 if record.auto_restart {
                     warn!(process_id = %id, "managed process exited; restart is enabled");
@@ -1637,11 +1647,12 @@ async fn monitor_processes(state: AppState) {
                 };
                 if exited {
                     manager.children.remove(&id);
-                    let log_path = manager
+                    let (log_path, on_demand) = manager
                         .processes
                         .get(&id)
                         .filter(|record| record.game.as_deref() == Some("blockheads_1"))
-                        .and_then(|record| record.log_path.clone());
+                        .map(|record| (record.log_path.clone(), record.on_demand))
+                        .unwrap_or((None, false));
                     if let Some(record) = manager.processes.get_mut(&id) {
                         let is_on_demand = record.on_demand;
                         record.pid = None;
@@ -1654,9 +1665,10 @@ async fn monitor_processes(state: AppState) {
                         }
                     }
                     if let Some(log_path) = log_path {
+                        let kind = if on_demand { "server_standby" } else { "server_stopped" };
                         if let Err(error) = append_server_activity(
                             &log_path,
-                            "server_stopped",
+                            kind,
                             now_activity_timestamp(),
                         )
                         .await
@@ -1677,11 +1689,12 @@ async fn monitor_processes(state: AppState) {
                 })
                 .collect();
             for id in orphaned_ids {
-                let log_path = manager
+                let (log_path, on_demand) = manager
                     .processes
                     .get(&id)
                     .filter(|record| record.game.as_deref() == Some("blockheads_1"))
-                    .and_then(|record| record.log_path.clone());
+                    .map(|record| (record.log_path.clone(), record.on_demand))
+                    .unwrap_or((None, false));
                 if let Some(record) = manager.processes.get_mut(&id) {
                     let is_on_demand = record.on_demand;
                     record.pid = None;
@@ -1693,9 +1706,10 @@ async fn monitor_processes(state: AppState) {
                     }
                 }
                 if let Some(log_path) = log_path {
+                    let kind = if on_demand { "server_standby" } else { "server_stopped" };
                     if let Err(error) = append_server_activity(
                         &log_path,
-                        "server_stopped",
+                        kind,
                         now_activity_timestamp(),
                     )
                     .await
@@ -1986,7 +2000,7 @@ async fn start_server_internal(state: AppState, id: String, input: StartServer) 
     let run_id = Uuid::new_v4().to_string();
     let started_at = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     
-    log_file.write_all(format!("\n=== Starting run {run_id} at {started_at} (auto-start) ===\n").as_bytes()).await?;
+    log_file.write_all(format!("\n=== Starting run {run_id} at {started_at} (auto-start) ===\n=== Activity server_started {started_at} ===\n").as_bytes()).await?;
     log_file.flush().await?;
     
     let run_offset = log_file.metadata().await?.len();
@@ -2120,7 +2134,7 @@ fn parse_server_activity_line(line: &str) -> Option<ServerActivity> {
         let time = fields.next()?.trim_end_matches("===");
         if !matches!(
             kind,
-            "server_started" | "server_restarted" | "server_stopped"
+            "server_started" | "server_restarted" | "server_stopped" | "server_standby"
         ) {
             return None;
         }
@@ -2129,6 +2143,7 @@ fn parse_server_activity_line(line: &str) -> Option<ServerActivity> {
             message: match kind {
                 "server_started" => "Server started",
                 "server_restarted" => "Server restarted",
+                "server_standby" => "Server on standby — starts when a player joins",
                 _ => "Server stopped",
             }
             .to_string(),
@@ -2386,13 +2401,21 @@ mod tests {
 
     #[test]
     fn parses_server_lifecycle_activity_markers() {
-        let activities =
-            parse_server_activities("=== Activity server_restarted 2026-10-01 08:09:03.998 ===\n");
+        let activities = parse_server_activities(concat!(
+            "=== Activity server_restarted 2026-10-01 08:09:03.998 ===\n",
+            "=== Activity server_standby 2026-10-01 08:10:03.998 ===\n",
+        ));
 
-        assert_eq!(activities.len(), 1);
+        assert_eq!(activities.len(), 2);
         assert_eq!(activities[0].kind, "server_restarted");
         assert_eq!(activities[0].message, "Server restarted");
         assert_eq!(activities[0].timestamp, "2026-10-01 08:09:03.998");
+        assert_eq!(activities[1].kind, "server_standby");
+        assert_eq!(
+            activities[1].message,
+            "Server on standby — starts when a player joins"
+        );
+        assert_eq!(activities[1].timestamp, "2026-10-01 08:10:03.998");
     }
 
     #[test]
@@ -2457,16 +2480,16 @@ mod tests {
     }
 
     #[test]
-    fn blockheads_start_args_include_save_delay_and_plan_gated_no_exit() {
-        let base = StartServer {
+    fn blockheads_start_args_include_save_delay() {
+        let input = StartServer {
             world_id: "world123".into(),
             game: "blockheads_1".into(),
             port: 30_123,
             max_players: 8,
-            no_exit: false,
+            on_demand: true,
         };
         assert_eq!(
-            blockheads_server_args(&base),
+            blockheads_server_args(&input),
             [
                 "--load",
                 "world123",
@@ -2477,15 +2500,6 @@ mod tests {
                 "--save_delay",
                 "3",
             ]
-        );
-
-        let premium = StartServer {
-            no_exit: true,
-            ..base
-        };
-        assert_eq!(
-            blockheads_server_args(&premium).last().map(String::as_str),
-            Some("--no-exit")
         );
     }
 
