@@ -25,6 +25,7 @@ use std::{
 use tokio::{
     fs::{self, OpenOptions},
     io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
+    net::UdpSocket,
     process::{Child, Command},
     sync::RwLock,
 };
@@ -41,6 +42,7 @@ struct AppState {
     server_binary: PathBuf,
     server_cwd: PathBuf,
     saves_dir: PathBuf,
+    udp_proxies: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -115,6 +117,12 @@ struct ProcessRecord {
     run_offset: u64,
     #[serde(default)]
     detached: bool,
+    #[serde(default)]
+    on_demand: bool,
+    #[serde(default)]
+    on_demand_ready: bool,
+    #[serde(default)]
+    public_port: u16,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -155,6 +163,7 @@ struct ProcessView {
     run_id: Option<String>,
     log_path: Option<String>,
     detached: bool,
+    on_demand: bool,
 }
 
 #[derive(Serialize)]
@@ -170,7 +179,7 @@ struct StartServer {
     port: u16,
     max_players: u16,
     #[serde(default)]
-    no_exit: bool,
+    on_demand: bool,
 }
 
 #[derive(Deserialize)]
@@ -179,7 +188,7 @@ struct ServerCommand {
 }
 
 fn blockheads_server_args(input: &StartServer) -> Vec<String> {
-    let mut args = vec![
+    vec![
         "--load".to_string(),
         input.world_id.clone(),
         "--port".to_string(),
@@ -188,11 +197,7 @@ fn blockheads_server_args(input: &StartServer) -> Vec<String> {
         input.max_players.to_string(),
         "--save_delay".to_string(),
         "3".to_string(),
-    ];
-    if input.no_exit {
-        args.push("--no-exit".to_string());
-    }
-    args
+    ]
 }
 
 fn world_logs_dir(base_dir: &FsPath, world_id: &str) -> PathBuf {
@@ -265,6 +270,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         saves_dir: PathBuf::from(env::var("BLOCKHEADS_SAVES_DIR").unwrap_or_else(|_| {
             "/home/novadev/GNUstep/Library/ApplicationSupport/TheBlockheads/saves".into()
         })),
+        udp_proxies: Arc::new(RwLock::new(HashMap::new())),
     };
     load_records(&state).await?;
     load_deletion_jobs(&state).await?;
@@ -272,6 +278,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let monitor_state = state.clone();
     tokio::spawn(async move {
         monitor_processes(monitor_state).await;
+    });
+    let udp_state = state.clone();
+    tokio::spawn(async move {
+        monitor_udp_traffic(udp_state).await;
     });
 
     let protected = Router::new()
@@ -389,6 +399,9 @@ async fn create_process(
         log_path: None,
         run_offset: 0,
         detached: false,
+        on_demand: false,
+        on_demand_ready: false,
+        public_port: 0,
     };
 
     let mut manager = state.inner.write().await;
@@ -585,7 +598,24 @@ async fn start_server(
     let console_stdin = console_file
         .try_clone()
         .map_err(|error| internal_error(error.to_string()))?;
-    let args = blockheads_server_args(&input);
+    
+    // For on-demand servers, use offset port for the actual server process
+    // The UDP proxy will bind to the public port and forward to this offset port
+    let server_port = if input.on_demand {
+        input.port + 10000
+    } else {
+        input.port
+    };
+    
+    let server_input = StartServer {
+        world_id: input.world_id.clone(),
+        game: input.game.clone(),
+        port: server_port,
+        max_players: input.max_players,
+        on_demand: input.on_demand,
+    };
+    
+    let args = blockheads_server_args(&server_input);
     let child = Command::new(&state.server_binary)
         .args(&args)
         .current_dir(&state.server_cwd)
@@ -630,6 +660,9 @@ async fn start_server(
             log_path: None,
             run_offset: 0,
             detached: false,
+            on_demand: false,
+            on_demand_ready: false,
+            public_port: 0,
         });
     record.command = state.server_binary.to_string_lossy().into_owned();
     record.args = args;
@@ -644,6 +677,9 @@ async fn start_server(
     record.log_path = Some(log_path);
     record.run_offset = run_offset;
     record.detached = false;
+    record.on_demand = input.on_demand;
+    record.on_demand_ready = !input.on_demand;
+    record.public_port = input.port; // Store original public port for proxy
     record.updated_at = timestamp;
 
     persist_records(&state, &manager.processes)
@@ -692,6 +728,8 @@ async fn stop_process(
     record.pid = None;
     record.status = ProcessStatus::Stopped;
     record.detached = false;
+    record.on_demand = false; // Disable on-demand when explicitly stopped
+    record.on_demand_ready = false;
     record.updated_at = now();
     let stopped_log = (was_running && record.game.as_deref() == Some("blockheads_1"))
         .then(|| record.log_path.clone())
@@ -1046,8 +1084,8 @@ async fn server_status(
     };
 
     let is_running =
-        record.status == ProcessStatus::Running && record.pid.is_some_and(process_is_alive);
-    let player_count = if is_running {
+        record.status == ProcessStatus::Running && (record.pid.is_some_and(process_is_alive) || record.on_demand);
+    let player_count = if is_running && record.pid.is_some_and(process_is_alive) {
         let Some(log_path) = record.log_path.as_ref() else {
             return Err(internal_error("running server has no log path"));
         };
@@ -1560,6 +1598,27 @@ async fn monitor_processes(state: AppState) {
         let restart_ids = {
             let mut manager = state.inner.write().await;
             let mut restart_ids = Vec::new();
+            
+            // Check for "World load complete." in logs of running on-demand servers
+            let process_ids: Vec<String> = manager.processes.keys().cloned().collect();
+            for id in process_ids {
+                if let Some(record) = manager.processes.get(&id) {
+                    if record.on_demand && !record.on_demand_ready && record.status == ProcessStatus::Running {
+                        if let Some(log_path) = &record.log_path {
+                            if let Ok(content) = check_log_for_world_complete(log_path, record.run_offset).await {
+                                if content {
+                                    info!(process_id = %id, "World load complete detected, marking server as ready");
+                                    if let Some(r) = manager.processes.get_mut(&id) {
+                                        r.on_demand_ready = true;
+                                        r.updated_at = now();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            
             let child_ids: Vec<String> = manager.children.keys().cloned().collect();
             for id in child_ids {
                 let exited = match manager.children.get_mut(&id) {
@@ -1584,10 +1643,13 @@ async fn monitor_processes(state: AppState) {
                         .filter(|record| record.game.as_deref() == Some("blockheads_1"))
                         .and_then(|record| record.log_path.clone());
                     if let Some(record) = manager.processes.get_mut(&id) {
+                        let is_on_demand = record.on_demand;
                         record.pid = None;
-                        record.status = ProcessStatus::Exited;
+                        // For on-demand servers, keep status as Running when process exits
+                        record.status = if is_on_demand { ProcessStatus::Running } else { ProcessStatus::Exited };
                         record.updated_at = now();
-                        if record.auto_restart {
+                        record.on_demand_ready = false; // Reset ready state on exit
+                        if record.auto_restart && !is_on_demand {
                             restart_ids.push(id.clone());
                         }
                     }
@@ -1621,10 +1683,12 @@ async fn monitor_processes(state: AppState) {
                     .filter(|record| record.game.as_deref() == Some("blockheads_1"))
                     .and_then(|record| record.log_path.clone());
                 if let Some(record) = manager.processes.get_mut(&id) {
+                    let is_on_demand = record.on_demand;
                     record.pid = None;
-                    record.status = ProcessStatus::Exited;
+                    record.status = if is_on_demand { ProcessStatus::Running } else { ProcessStatus::Exited };
                     record.updated_at = now();
-                    if record.auto_restart {
+                    record.on_demand_ready = false;
+                    if record.auto_restart && !is_on_demand {
                         restart_ids.push(id.clone());
                     }
                 }
@@ -1701,6 +1765,301 @@ async fn force_remove_world_dir(root: &FsPath) -> Result<(), std::io::Error> {
             }
         }
     }
+    Ok(())
+}
+
+async fn check_log_for_world_complete(log_path: &PathBuf, run_offset: u64) -> Result<bool, std::io::Error> {
+    let mut file = fs::File::open(log_path).await?;
+    let file_length = file.metadata().await?.len();
+    let safe_offset = run_offset.min(file_length);
+    file.seek(std::io::SeekFrom::Start(safe_offset)).await?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
+    let content = String::from_utf8_lossy(&bytes);
+    Ok(content.contains("World load complete."))
+}
+
+async fn monitor_udp_traffic(state: AppState) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+    loop {
+        interval.tick().await;
+        
+        let servers_to_proxy = {
+            let manager = state.inner.read().await;
+            let mut servers = Vec::new();
+            
+            for (id, record) in &manager.processes {
+                if record.on_demand 
+                    && record.status == ProcessStatus::Running 
+                    && record.game.as_deref() == Some("blockheads_1")
+                    && record.public_port > 0
+                {
+                    let proxies = state.udp_proxies.read().await;
+                    if !proxies.contains_key(id) {
+                        servers.push((id.clone(), record.public_port, record.world_id.clone()));
+                    }
+                }
+            }
+            servers
+        };
+        
+        for (id, port, world_id) in servers_to_proxy {
+            let state_clone = state.clone();
+            let id_clone = id.clone();
+            let handle = tokio::spawn(async move {
+                run_udp_proxy(state_clone, id_clone, port, world_id).await;
+            });
+            
+            let mut proxies = state.udp_proxies.write().await;
+            proxies.insert(id, handle);
+        }
+    }
+}
+
+async fn run_udp_proxy(state: AppState, server_id: String, public_port: u16, world_id: Option<String>) {
+    let bind_addr = format!("0.0.0.0:{}", public_port);
+    info!(server_id = %server_id, %bind_addr, "Starting UDP proxy for on-demand server");
+
+    // Try to bind to the public port
+    match UdpSocket::bind(&bind_addr).await {
+        Ok(socket) => {
+            let server_port = public_port + 10000; // Use offset port for actual server
+            let server_addr: SocketAddr = match format!("127.0.0.1:{}", server_port).parse() {
+                Ok(addr) => addr,
+                Err(e) => {
+                    error!(server_id = %server_id, %e, "Invalid server address");
+                    let mut proxies = state.udp_proxies.write().await;
+                    proxies.remove(&server_id);
+                    return;
+                }
+            };
+
+            // Persistent socket used to talk to the backend server. The server
+            // replies to this socket's address, so we must keep it alive and
+            // read responses back to relay them to the client.
+            let backend = match UdpSocket::bind("0.0.0.0:0").await {
+                Ok(s) => s,
+                Err(e) => {
+                    error!(server_id = %server_id, %e, "Failed to bind backend UDP socket");
+                    let mut proxies = state.udp_proxies.write().await;
+                    proxies.remove(&server_id);
+                    return;
+                }
+            };
+
+            let mut client_addr: Option<SocketAddr> = None;
+            let mut client_buf = [0u8; 65535];
+            let mut backend_buf = [0u8; 65535];
+            let mut dropping = true;
+
+            loop {
+                // Check if we should stop proxying
+                let should_stop = {
+                    let manager = state.inner.read().await;
+                    let record = manager.processes.get(&server_id);
+                    match record {
+                        Some(r) => !r.on_demand || r.status != ProcessStatus::Running,
+                        None => true,
+                    }
+                };
+
+                if should_stop {
+                    info!(server_id = %server_id, "Stopping UDP proxy");
+                    let mut proxies = state.udp_proxies.write().await;
+                    proxies.remove(&server_id);
+                    return;
+                }
+
+                // Check if server is ready
+                let is_ready = {
+                    let manager = state.inner.read().await;
+                    manager.processes.get(&server_id)
+                        .map(|r| r.on_demand_ready && r.pid.is_some_and(process_is_alive))
+                        .unwrap_or(false)
+                };
+
+                // If server is ready and we were dropping, switch to forwarding
+                if is_ready && dropping {
+                    dropping = false;
+                    info!(server_id = %server_id, "Server ready, now forwarding UDP packets");
+                }
+
+                // If server stopped but we were forwarding, go back to dropping
+                if !is_ready && !dropping {
+                    dropping = true;
+                    info!(server_id = %server_id, "Server stopped, dropping UDP packets");
+                }
+
+                // Wait for either a client packet on the public socket or a
+                // reply from the backend server on the backend socket.
+                let client_recv = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    socket.recv_from(&mut client_buf),
+                );
+                let backend_recv = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    backend.recv_from(&mut backend_buf),
+                );
+
+                tokio::select! {
+                    client_result = client_recv => {
+                        match client_result {
+                            Ok(Ok((len, src))) => {
+                                client_addr = Some(src);
+                                if dropping {
+                                    // Drop packet and start server if not running
+                                    let needs_start = {
+                                        let manager = state.inner.read().await;
+                                        manager.processes.get(&server_id)
+                                            .map(|r| r.on_demand && !r.pid.is_some_and(process_is_alive))
+                                            .unwrap_or(false)
+                                    };
+
+                                    if needs_start {
+                                        if let Some(world_id) = &world_id {
+                                            info!(server_id = %server_id, "UDP traffic detected, starting on-demand server");
+
+                                            // Start server on localhost with offset port
+                                            let start_input = StartServer {
+                                                world_id: world_id.clone(),
+                                                game: "blockheads_1".to_string(),
+                                                port: server_port, // Use offset port
+                                                max_players: 32,
+                                                on_demand: true,
+                                            };
+
+                                            let _ = start_server_internal(state.clone(), server_id.clone(), start_input).await;
+                                        }
+                                    }
+                                    // Packet is dropped
+                                } else {
+                                    // Forward packet to actual server on localhost
+                                    let _ = backend.send_to(&client_buf[..len], server_addr).await;
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                warn!(server_id = %server_id, %e, "UDP socket error");
+                            }
+                            Err(_) => {
+                                // Timeout, continue loop
+                            }
+                        }
+                    }
+                    backend_result = backend_recv => {
+                        if let Ok(Ok((len, _))) = backend_result {
+                            // Relay the server's reply back to the client
+                            if let Some(dst) = client_addr {
+                                let _ = socket.send_to(&backend_buf[..len], dst).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            error!(server_id = %server_id, %bind_addr, %e, "Failed to bind UDP socket for proxy - port may be in use by another process");
+            let mut proxies = state.udp_proxies.write().await;
+            proxies.remove(&server_id);
+        }
+    }
+}
+
+async fn start_server_internal(state: AppState, id: String, input: StartServer) -> Result<(), Box<dyn std::error::Error>> {
+    if !valid_world_id(&id) {
+        return Err("invalid server ID".into());
+    }
+    if input.game != "blockheads_1" {
+        return Err("Blockheads 2 servers are not available yet".into());
+    }
+    
+    let mut manager = state.inner.write().await;
+    if let Some(record) = manager.processes.get(&id) {
+        if record.pid.is_some_and(process_is_alive) {
+            return Ok(());
+        }
+    }
+    
+    let world_id = input.world_id.clone();
+    let logs_dir = world_logs_dir(&state.logs_dir, &world_id);
+    fs::create_dir_all(&logs_dir).await?;
+    let (log_path, mut log_file) = open_daily_log(&logs_dir).await?;
+    let run_id = Uuid::new_v4().to_string();
+    let started_at = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    
+    log_file.write_all(format!("\n=== Starting run {run_id} at {started_at} (auto-start) ===\n").as_bytes()).await?;
+    log_file.flush().await?;
+    
+    let run_offset = log_file.metadata().await?.len();
+    let stderr = log_file.try_clone().await?;
+    
+    let console_dir = state.data_dir.join("console");
+    fs::create_dir_all(&console_dir).await?;
+    let console_fifo = console_dir.join(format!("{id}.stdin"));
+    ensure_fifo(&console_fifo)?;
+    
+    let console_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&console_fifo)?;
+    let console_stdin = console_file.try_clone()?;
+    
+    let args = blockheads_server_args(&input);
+    let child = Command::new(&state.server_binary)
+        .args(&args)
+        .current_dir(&state.server_cwd)
+        .stdin(std::process::Stdio::from(console_stdin))
+        .stdout(log_file.into_std().await)
+        .stderr(stderr.into_std().await)
+        .spawn()?;
+    
+    let pid = child.id();
+    manager.children.insert(id.clone(), child);
+    manager.console_inputs.insert(id.clone(), fs::File::from_std(console_file));
+    
+    let timestamp = now();
+    let record = manager.processes.entry(id.clone()).or_insert_with(|| ProcessRecord {
+        id: id.clone(),
+        command: String::new(),
+        args: Vec::new(),
+        cwd: None,
+        env: HashMap::new(),
+        auto_restart: false,
+        pid: None,
+        status: ProcessStatus::Stopped,
+        created_at: timestamp,
+        updated_at: timestamp,
+        world_id: None,
+        game: None,
+        run_id: None,
+        run_started_at: None,
+        console_fifo: None,
+        log_path: None,
+        run_offset: 0,
+        detached: false,
+        on_demand: false,
+        on_demand_ready: false,
+        public_port: 0,
+    });
+    
+    record.command = state.server_binary.to_string_lossy().into_owned();
+    record.args = args;
+    record.cwd = Some(state.server_cwd.to_string_lossy().into_owned());
+    record.world_id = Some(input.world_id);
+    record.game = Some(input.game);
+    record.pid = pid;
+    record.status = ProcessStatus::Running;
+    record.run_id = Some(run_id);
+    record.run_started_at = Some(timestamp);
+    record.console_fifo = Some(console_fifo);
+    record.log_path = Some(log_path);
+    record.run_offset = run_offset;
+    record.detached = false;
+    record.on_demand = input.on_demand;
+    record.on_demand_ready = !input.on_demand;
+    record.public_port = input.port; // Store original public port for proxy
+    record.updated_at = timestamp;
+    
+    persist_records(&state, &manager.processes).await?;
     Ok(())
 }
 
@@ -1958,6 +2317,7 @@ impl From<&ProcessRecord> for ProcessView {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             detached: record.detached,
+            on_demand: record.on_demand,
         }
     }
 }
