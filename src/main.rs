@@ -696,12 +696,13 @@ async fn stop_process(
 ) -> Result<Json<ProcessView>, (StatusCode, Json<ErrorView>)> {
     validate_id(&id)?;
     let mut manager = state.inner.write().await;
-    let pid = manager
-        .processes
-        .get(&id)
-        .ok_or_else(|| not_found("process not found"))?
-        .pid;
-    let was_running = pid.is_some_and(process_is_alive);
+    let (pid, was_active) = {
+        let record = manager
+            .processes
+            .get(&id)
+            .ok_or_else(|| not_found("process not found"))?;
+        (record.pid, record.status == ProcessStatus::Running)
+    };
     if let Some(pid) = pid {
         if process_is_alive(pid) {
             if let Some(child) = manager.children.get_mut(&id) {
@@ -731,7 +732,7 @@ async fn stop_process(
     record.on_demand = false; // Disable on-demand when explicitly stopped
     record.on_demand_ready = false;
     record.updated_at = now();
-    let stopped_log = (was_running && record.game.as_deref() == Some("blockheads_1"))
+    let stopped_log = (was_active && record.game.as_deref() == Some("blockheads_1"))
         .then(|| record.log_path.clone())
         .flatten();
     if let Some(log_path) = stopped_log {
