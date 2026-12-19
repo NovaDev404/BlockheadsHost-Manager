@@ -27,9 +27,6 @@ argument vector, never through a shell:
 ./blockheads_server171 --load WORLD_ID --port PORT --max_players AMOUNT --save_delay 3
 ```
 
-For Sapphire and Diamond plans, BlockheadsHost requests `--no-exit` when starting
-the world. Amethyst starts omit that flag.
-
 By default the world run logs are under:
 
 ```text
@@ -76,7 +73,7 @@ curl -X POST http://127.0.0.1:4040/v1/processes \
 
 The game API uses the Supabase server row ID as the manager process ID:
 
-* `POST /v1/servers/{id}/start` with `{ "world_id": "...", "game": "blockheads_1", "port": 1234, "max_players": 8, "no_exit": false }`; set `no_exit` to `true` for Sapphire or Diamond.
+* `POST /v1/servers/{id}/start` with `{ "world_id": "...", "game": "blockheads_1", "port": 1234, "max_players": 8, "no_exit": false }`;
 * `POST /v1/servers/{id}/stop`
 * `POST /v1/servers/{id}/disconnect` to leave the world running and persist it as disconnected
 * `POST /v1/servers/{id}/reconnect` to re-check the surviving process and reconnect it
