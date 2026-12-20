@@ -1172,28 +1172,19 @@ async fn server_activity(
     }
     paths.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
 
-    const MAX_ACTIVITY_FILES: usize = 7;
-    const MAX_ACTIVITY_FILE_BYTES: u64 = 256 * 1024;
+    // Log files are named by run start date and runs are sequential, so files
+    // sorted newest-first contain the newest events first. Read each file in
+    // full and stop once enough events are collected — older files cannot
+    // contain anything newer than the runs already processed.
     let mut activities = Vec::new();
-    for path in paths.into_iter().take(MAX_ACTIVITY_FILES) {
-        let mut file = fs::File::open(&path)
-            .await
-            .map_err(|error| internal_error(error.to_string()))?;
-        let length = file
-            .metadata()
-            .await
-            .map_err(|error| internal_error(error.to_string()))?
-            .len();
-        file.seek(std::io::SeekFrom::Start(
-            length.saturating_sub(MAX_ACTIVITY_FILE_BYTES),
-        ))
-        .await
-        .map_err(|error| internal_error(error.to_string()))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+    for path in paths {
+        let bytes = fs::read(&path)
             .await
             .map_err(|error| internal_error(error.to_string()))?;
         activities.extend(parse_server_activities(&String::from_utf8_lossy(&bytes)));
+        if activities.len() >= 5 {
+            break;
+        }
     }
     Ok(Json(latest_server_activities(activities)))
 }
