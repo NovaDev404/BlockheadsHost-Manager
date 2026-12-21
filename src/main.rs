@@ -42,7 +42,9 @@ struct AppState {
     server_binary: PathBuf,
     server_cwd: PathBuf,
     saves_dir: PathBuf,
+    plugins_dir: PathBuf,
     udp_proxies: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    plugin_overrides: Arc<RwLock<HashMap<String, HashSet<String>>>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -228,6 +230,44 @@ struct ServerLogFileView {
     size_bytes: u64,
 }
 
+#[derive(Clone, Deserialize)]
+struct PluginSpec {
+    id: String,
+    title: String,
+    description: String,
+    category: String,
+    critical: bool,
+    file: String,
+}
+
+#[derive(Deserialize)]
+struct PluginManifest {
+    plugins: Vec<PluginSpec>,
+}
+
+#[derive(Clone, Serialize)]
+struct PluginView {
+    id: String,
+    title: String,
+    description: String,
+    category: String,
+    critical: bool,
+    enabled: bool,
+    available: bool,
+}
+
+#[derive(Serialize)]
+struct PluginListView {
+    plugins: Vec<PluginView>,
+    server_running: bool,
+}
+
+#[derive(Deserialize)]
+struct SetPlugin {
+    plugin_id: String,
+    enabled: bool,
+}
+
 #[derive(Serialize)]
 struct ErrorView {
     error: String,
@@ -256,6 +296,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("BLOCKHEADS_MANAGER_TOKEN must be at least 32 characters".into());
     }
 
+    // Plugin paths are passed to the server via LD_PRELOAD, which resolves them
+    // relative to the server's cwd — so they must be absolute.
+    let plugins_dir = PathBuf::from(env::var("BLOCKHEADS_PLUGINS_DIR").unwrap_or_else(|_| {
+        "/home/novadev/server/BlockheadsHost/plugins".into()
+    }));
+    fs::create_dir_all(&plugins_dir).await?;
+    let plugins_dir = plugins_dir.canonicalize().unwrap_or(plugins_dir);
+
     let state = AppState {
         inner: Arc::new(RwLock::new(ManagerState::default())),
         deletion_jobs: Arc::new(RwLock::new(HashMap::new())),
@@ -270,10 +318,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         saves_dir: PathBuf::from(env::var("BLOCKHEADS_SAVES_DIR").unwrap_or_else(|_| {
             "/home/novadev/GNUstep/Library/ApplicationSupport/TheBlockheads/saves".into()
         })),
+        plugins_dir,
         udp_proxies: Arc::new(RwLock::new(HashMap::new())),
+        plugin_overrides: Arc::new(RwLock::new(HashMap::new())),
     };
     load_records(&state).await?;
     load_deletion_jobs(&state).await?;
+    load_plugin_overrides(&state).await?;
     resume_server_deletions(state.clone()).await;
     let monitor_state = state.clone();
     tokio::spawn(async move {
@@ -309,6 +360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/servers/{id}/logs", get(server_logs))
         .route("/v1/servers/{id}/log-files", get(server_log_files))
         .route("/v1/servers/{id}/log-files/{date}", get(server_log_file))
+        .route("/v1/servers/{id}/plugins", get(list_server_plugins).put(set_server_plugin))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate));
 
     let app = Router::new().merge(protected).with_state(state);
@@ -616,21 +668,24 @@ async fn start_server(
     };
     
     let args = blockheads_server_args(&server_input);
-    let child = Command::new(&state.server_binary)
+    let mut command = Command::new(&state.server_binary);
+    command
         .args(&args)
         .current_dir(&state.server_cwd)
         .stdin(std::process::Stdio::from(console_stdin))
         .stdout(log_file.into_std().await)
-        .stderr(stderr.into_std().await)
-        .spawn()
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorView {
-                    error: format!("unable to start Blockheads server: {error}"),
-                }),
-            )
-        })?;
+        .stderr(stderr.into_std().await);
+    if let Some(preload) = plugin_preload(&state, &id).await {
+        command.env("LD_PRELOAD", preload);
+    }
+    let child = command.spawn().map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorView {
+                error: format!("unable to start Blockheads server: {error}"),
+            }),
+        )
+    })?;
 
     let pid = child.id();
     manager.children.insert(id.clone(), child);
@@ -1027,6 +1082,216 @@ async fn server_log_file(
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     Ok(response)
+}
+
+async fn load_plugin_manifest(state: &AppState) -> Result<Vec<PluginSpec>, String> {
+    let path = state.plugins_dir.join("plugins.json");
+    let contents = fs::read_to_string(&path)
+        .await
+        .map_err(|error| format!("unable to read {}: {error}", path.display()))?;
+    let manifest: PluginManifest =
+        serde_json::from_str(&contents).map_err(|error| format!("invalid plugins.json: {error}"))?;
+    let plugins = manifest
+        .plugins
+        .into_iter()
+        .filter(|spec| {
+            let valid = spec.file.ends_with(".so") && !spec.file.contains("..");
+            if !valid {
+                warn!(plugin = %spec.id, file = %spec.file, "skipping plugin with unsafe file path");
+            }
+            valid
+        })
+        .collect();
+    Ok(plugins)
+}
+
+fn plugin_path(state: &AppState, spec: &PluginSpec) -> PathBuf {
+    state.plugins_dir.join(&spec.file)
+}
+
+fn plugin_view(
+    state: &AppState,
+    spec: &PluginSpec,
+    enabled_ids: Option<&HashSet<String>>,
+) -> PluginView {
+    PluginView {
+        id: spec.id.clone(),
+        title: spec.title.clone(),
+        description: spec.description.clone(),
+        category: spec.category.clone(),
+        critical: spec.critical,
+        enabled: spec.critical || enabled_ids.is_some_and(|ids| ids.contains(spec.id.as_str())),
+        available: plugin_path(state, spec).is_file(),
+    }
+}
+
+fn plugin_list_view(
+    state: &AppState,
+    plugins: &[PluginSpec],
+    enabled_ids: Option<&HashSet<String>>,
+    server_running: bool,
+) -> PluginListView {
+    PluginListView {
+        plugins: plugins
+            .iter()
+            .map(|spec| plugin_view(state, spec, enabled_ids))
+            .collect(),
+        server_running,
+    }
+}
+
+async fn server_plugin_state(
+    state: &AppState,
+    id: &str,
+) -> (Option<HashSet<String>>, bool) {
+    let overrides = state.plugin_overrides.read().await;
+    let manager = state.inner.read().await;
+    let running = manager
+        .processes
+        .get(id)
+        .is_some_and(|record| record.status == ProcessStatus::Running);
+    (overrides.get(id).cloned(), running)
+}
+
+async fn list_server_plugins(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PluginListView>, (StatusCode, Json<ErrorView>)> {
+    validate_id(&id)?;
+    let plugins = load_plugin_manifest(&state)
+        .await
+        .map_err(|error| {
+            warn!(%error, "failed to load plugin manifest");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorView {
+                    error: "unable to load plugin manifest".into(),
+                }),
+            )
+        })?;
+    let (enabled_ids, server_running) = server_plugin_state(&state, &id).await;
+    Ok(Json(plugin_list_view(
+        &state,
+        &plugins,
+        enabled_ids.as_ref(),
+        server_running,
+    )))
+}
+
+async fn set_server_plugin(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<SetPlugin>,
+) -> Result<Json<PluginListView>, (StatusCode, Json<ErrorView>)> {
+    validate_id(&id)?;
+    let plugins = load_plugin_manifest(&state)
+        .await
+        .map_err(|error| {
+            warn!(%error, "failed to load plugin manifest");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorView {
+                    error: "unable to load plugin manifest".into(),
+                }),
+            )
+        })?;
+    let spec = plugins
+        .iter()
+        .find(|spec| spec.id == input.plugin_id)
+        .ok_or_else(|| not_found("plugin not found"))?;
+    if spec.critical && !input.enabled {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorView {
+                error: "critical patches are always enabled".into(),
+            }),
+        ));
+    }
+
+    {
+        let mut overrides = state.plugin_overrides.write().await;
+        let enabled_ids = overrides.entry(id.clone()).or_default();
+        if input.enabled {
+            enabled_ids.insert(spec.id.clone());
+        } else {
+            enabled_ids.remove(&spec.id);
+        }
+        persist_plugin_overrides(&state, &overrides)
+            .await
+            .map_err(internal_error)?;
+    }
+
+    let (enabled_ids, server_running) = server_plugin_state(&state, &id).await;
+    Ok(Json(plugin_list_view(
+        &state,
+        &plugins,
+        enabled_ids.as_ref(),
+        server_running,
+    )))
+}
+
+async fn load_plugin_overrides(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
+    let path = state.data_dir.join("plugin-overrides.json");
+    let contents = match fs::read_to_string(path).await {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let overrides: HashMap<String, HashSet<String>> = serde_json::from_str(&contents)?;
+    let mut stored = state.plugin_overrides.write().await;
+    *stored = overrides;
+    Ok(())
+}
+
+async fn persist_plugin_overrides(
+    state: &AppState,
+    overrides: &HashMap<String, HashSet<String>>,
+) -> Result<(), String> {
+    let path = state.data_dir.join("plugin-overrides.json");
+    let temporary = state.data_dir.join("plugin-overrides.json.tmp");
+    let contents = serde_json::to_vec_pretty(overrides).map_err(|error| error.to_string())?;
+    let mut file = fs::File::create(&temporary)
+        .await
+        .map_err(|error| error.to_string())?;
+    file.write_all(&contents)
+        .await
+        .map_err(|error| error.to_string())?;
+    file.sync_all().await.map_err(|error| error.to_string())?;
+    fs::rename(temporary, path)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn plugin_preload(state: &AppState, server_id: &str) -> Option<String> {
+    let plugins = match load_plugin_manifest(state).await {
+        Ok(plugins) => plugins,
+        Err(error) => {
+            warn!(%error, "unable to load plugin manifest for server start");
+            return None;
+        }
+    };
+    let enabled_ids = state.plugin_overrides.read().await.get(server_id).cloned();
+    let mut paths = Vec::new();
+    for spec in &plugins {
+        if !spec.critical && !enabled_ids.as_ref().is_some_and(|ids| ids.contains(&spec.id)) {
+            continue;
+        }
+        let path = plugin_path(state, spec);
+        if path.is_file() {
+            paths.push(path.to_string_lossy().into_owned());
+        } else {
+            warn!(plugin = %spec.id, path = %path.display(), "plugin binary missing, skipping");
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    let mut preload = env::var("LD_PRELOAD").unwrap_or_default();
+    if !preload.is_empty() {
+        preload.push(':');
+    }
+    preload.push_str(&paths.join(":"));
+    Some(preload)
 }
 
 async fn read_log_time_range(path: &FsPath) -> Result<(Option<String>, Option<String>), String> {
@@ -2010,13 +2275,17 @@ async fn start_server_internal(state: AppState, id: String, input: StartServer) 
     let console_stdin = console_file.try_clone()?;
     
     let args = blockheads_server_args(&input);
-    let child = Command::new(&state.server_binary)
+    let mut command = Command::new(&state.server_binary);
+    command
         .args(&args)
         .current_dir(&state.server_cwd)
         .stdin(std::process::Stdio::from(console_stdin))
         .stdout(log_file.into_std().await)
-        .stderr(stderr.into_std().await)
-        .spawn()?;
+        .stderr(stderr.into_std().await);
+    if let Some(preload) = plugin_preload(&state, &id).await {
+        command.env("LD_PRELOAD", preload);
+    }
+    let child = command.spawn()?;
     
     let pid = child.id();
     manager.children.insert(id.clone(), child);
