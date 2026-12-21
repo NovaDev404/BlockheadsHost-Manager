@@ -296,7 +296,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("BLOCKHEADS_MANAGER_TOKEN must be at least 32 characters".into());
     }
 
-    // Plugin paths are passed to the server via LD_PRELOAD, which resolves them
+    // Plugin paths are passed to the server via the dynamic linker's
+    // --preload option (or LD_PRELOAD as a fallback), which resolves them
     // relative to the server's cwd — so they must be absolute.
     let plugins_dir = PathBuf::from(env::var("BLOCKHEADS_PLUGINS_DIR").unwrap_or_else(|_| {
         "/home/novadev/server/BlockheadsHost/plugins".into()
@@ -304,16 +305,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&plugins_dir).await?;
     let plugins_dir = plugins_dir.canonicalize().unwrap_or(plugins_dir);
 
+    let server_binary = PathBuf::from(
+        env::var("BLOCKHEADS_SERVER_BINARY")
+            .unwrap_or_else(|_| "./blockheads_server171".into()),
+    );
+    let server_binary = server_binary.canonicalize().unwrap_or(server_binary);
+
     let state = AppState {
         inner: Arc::new(RwLock::new(ManagerState::default())),
         deletion_jobs: Arc::new(RwLock::new(HashMap::new())),
         token: Arc::from(token),
         data_dir,
         logs_dir,
-        server_binary: PathBuf::from(
-            env::var("BLOCKHEADS_SERVER_BINARY")
-                .unwrap_or_else(|_| "./blockheads_server171".into()),
-        ),
+        server_binary,
         server_cwd: PathBuf::from(env::var("BLOCKHEADS_SERVER_CWD").unwrap_or_else(|_| ".".into())),
         saves_dir: PathBuf::from(env::var("BLOCKHEADS_SAVES_DIR").unwrap_or_else(|_| {
             "/home/novadev/GNUstep/Library/ApplicationSupport/TheBlockheads/saves".into()
@@ -668,16 +672,14 @@ async fn start_server(
     };
     
     let args = blockheads_server_args(&server_input);
-    let mut command = Command::new(&state.server_binary);
+    let preload = plugin_preload(&state, &id).await;
+    let mut command = blockheads_server_command(&state, preload.as_deref());
     command
         .args(&args)
         .current_dir(&state.server_cwd)
         .stdin(std::process::Stdio::from(console_stdin))
         .stdout(log_file.into_std().await)
         .stderr(stderr.into_std().await);
-    if let Some(preload) = plugin_preload(&state, &id).await {
-        command.env("LD_PRELOAD", preload);
-    }
     let child = command.spawn().map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
@@ -1262,6 +1264,36 @@ async fn persist_plugin_overrides(
         .map_err(|error| error.to_string())
 }
 
+fn blockheads_server_command(state: &AppState, preload: Option<&str>) -> Command {
+    const LD_LINUX: &str = "/lib64/ld-linux-x86-64.so.2";
+    if let Some(list) = preload {
+        if FsPath::new(LD_LINUX).is_file() {
+            // Launch through the dynamic linker so plugins only apply to the
+            // server process. LD_PRELOAD would leak into child processes
+            // (e.g. the sh -c commands GNUstep spawns at startup), where the
+            // plugins' constructors crash on missing ObjC symbols.
+            let argv0 = state
+                .server_binary
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("blockheads_server171");
+            let mut command = Command::new(LD_LINUX);
+            command
+                .arg("--preload")
+                .arg(list)
+                .arg("--argv0")
+                .arg(argv0)
+                .arg(&state.server_binary);
+            return command;
+        }
+    }
+    let mut command = Command::new(&state.server_binary);
+    if let Some(list) = preload {
+        command.env("LD_PRELOAD", list);
+    }
+    command
+}
+
 async fn plugin_preload(state: &AppState, server_id: &str) -> Option<String> {
     let plugins = match load_plugin_manifest(state).await {
         Ok(plugins) => plugins,
@@ -1283,6 +1315,10 @@ async fn plugin_preload(state: &AppState, server_id: &str) -> Option<String> {
             warn!(plugin = %spec.id, path = %path.display(), "plugin binary missing, skipping");
         }
     }
+    // anti_dos_attacks must initialize before the other patches so its hooks
+    // win; ld.so runs preloaded constructors in reverse list order, so keep
+    // it last in the preload list.
+    paths.sort_by_key(|path| path.ends_with("anti_dos_attacks.so"));
     if paths.is_empty() {
         return None;
     }
@@ -2275,16 +2311,14 @@ async fn start_server_internal(state: AppState, id: String, input: StartServer) 
     let console_stdin = console_file.try_clone()?;
     
     let args = blockheads_server_args(&input);
-    let mut command = Command::new(&state.server_binary);
+    let preload = plugin_preload(&state, &id).await;
+    let mut command = blockheads_server_command(&state, preload.as_deref());
     command
         .args(&args)
         .current_dir(&state.server_cwd)
         .stdin(std::process::Stdio::from(console_stdin))
         .stdout(log_file.into_std().await)
         .stderr(stderr.into_std().await);
-    if let Some(preload) = plugin_preload(&state, &id).await {
-        command.env("LD_PRELOAD", preload);
-    }
     let child = command.spawn()?;
     
     let pid = child.id();
