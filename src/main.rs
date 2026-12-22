@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     fs::{self, OpenOptions},
@@ -45,6 +45,7 @@ struct AppState {
     plugins_dir: PathBuf,
     udp_proxies: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
     plugin_overrides: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    idle_empty_since: Arc<RwLock<HashMap<String, (u64, u64)>>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -125,6 +126,10 @@ struct ProcessRecord {
     on_demand_ready: bool,
     #[serde(default)]
     public_port: u16,
+    #[serde(default)]
+    no_exit: bool,
+    #[serde(default)]
+    idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -182,6 +187,10 @@ struct StartServer {
     max_players: u16,
     #[serde(default)]
     on_demand: bool,
+    #[serde(default)]
+    no_exit: bool,
+    #[serde(default)]
+    idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -200,6 +209,9 @@ fn blockheads_server_args(input: &StartServer) -> Vec<String> {
         "--save_delay".to_string(),
         "3".to_string(),
     ]
+    .into_iter()
+    .chain(input.no_exit.then(|| "--no-exit".to_string()))
+    .collect()
 }
 
 fn world_logs_dir(base_dir: &FsPath, world_id: &str) -> PathBuf {
@@ -325,6 +337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         plugins_dir,
         udp_proxies: Arc::new(RwLock::new(HashMap::new())),
         plugin_overrides: Arc::new(RwLock::new(HashMap::new())),
+        idle_empty_since: Arc::new(RwLock::new(HashMap::new())),
     };
     load_records(&state).await?;
     load_deletion_jobs(&state).await?;
@@ -337,6 +350,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let udp_state = state.clone();
     tokio::spawn(async move {
         monitor_udp_traffic(udp_state).await;
+    });
+    let idle_state = state.clone();
+    tokio::spawn(async move {
+        monitor_idle_servers(idle_state).await;
     });
 
     let protected = Router::new()
@@ -458,6 +475,8 @@ async fn create_process(
         on_demand: false,
         on_demand_ready: false,
         public_port: 0,
+        no_exit: false,
+        idle_timeout_secs: None,
     };
 
     let mut manager = state.inner.write().await;
@@ -669,6 +688,8 @@ async fn start_server(
         port: server_port,
         max_players: input.max_players,
         on_demand: input.on_demand,
+        no_exit: input.no_exit,
+        idle_timeout_secs: input.idle_timeout_secs,
     };
     
     let args = blockheads_server_args(&server_input);
@@ -720,6 +741,8 @@ async fn start_server(
             on_demand: false,
             on_demand_ready: false,
             public_port: 0,
+            no_exit: false,
+            idle_timeout_secs: None,
         });
     record.command = state.server_binary.to_string_lossy().into_owned();
     record.args = args;
@@ -737,6 +760,8 @@ async fn start_server(
     record.on_demand = input.on_demand;
     record.on_demand_ready = !input.on_demand;
     record.public_port = input.port; // Store original public port for proxy
+    record.no_exit = input.no_exit;
+    record.idle_timeout_secs = input.idle_timeout_secs;
     record.updated_at = timestamp;
 
     persist_records(&state, &manager.processes)
@@ -1388,29 +1413,10 @@ async fn server_status(
     let is_running =
         record.status == ProcessStatus::Running && (record.pid.is_some_and(process_is_alive) || record.on_demand);
     let player_count = if is_running && record.pid.is_some_and(process_is_alive) {
-        let Some(log_path) = record.log_path.as_ref() else {
+        if record.log_path.is_none() {
             return Err(internal_error("running server has no log path"));
-        };
-        let mut file = fs::File::open(log_path)
-            .await
-            .map_err(|error| internal_error(error.to_string()))?;
-        let file_length = file
-            .metadata()
-            .await
-            .map_err(|error| internal_error(error.to_string()))?
-            .len();
-        const MAX_PLAYER_LOG_BYTES: u64 = 256 * 1024;
-        let log_start = record
-            .run_offset
-            .max(file_length.saturating_sub(MAX_PLAYER_LOG_BYTES));
-        file.seek(std::io::SeekFrom::Start(log_start))
-            .await
-            .map_err(|error| internal_error(error.to_string()))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .await
-            .map_err(|error| internal_error(error.to_string()))?;
-        count_active_players(&String::from_utf8_lossy(&bytes))
+        }
+        count_record_players(&record).await.map_err(internal_error)?
     } else {
         0
     };
@@ -1747,6 +1753,32 @@ async fn server_command(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn count_record_players(record: &ProcessRecord) -> Result<usize, String> {
+    let Some(log_path) = record.log_path.as_ref() else {
+        return Ok(0);
+    };
+    let mut file = fs::File::open(log_path)
+        .await
+        .map_err(|error| error.to_string())?;
+    let file_length = file
+        .metadata()
+        .await
+        .map_err(|error| error.to_string())?
+        .len();
+    const MAX_PLAYER_LOG_BYTES: u64 = 256 * 1024;
+    let log_start = record
+        .run_offset
+        .max(file_length.saturating_sub(MAX_PLAYER_LOG_BYTES));
+    file.seek(std::io::SeekFrom::Start(log_start))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(count_active_players(&String::from_utf8_lossy(&bytes)))
+}
+
 fn count_active_players(log: &str) -> usize {
     let mut players = HashSet::new();
     for line in log.lines() {
@@ -2026,6 +2058,106 @@ async fn monitor_processes(state: AppState) {
     }
 }
 
+async fn monitor_idle_servers(state: AppState) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+    loop {
+        interval.tick().await;
+        let current = now();
+
+        let candidates: Vec<ProcessRecord> = {
+            let manager = state.inner.read().await;
+            manager
+                .processes
+                .values()
+                .filter(|record| {
+                    record.on_demand
+                        && record.status == ProcessStatus::Running
+                        && record.game.as_deref() == Some("blockheads_1")
+                        && record.pid.is_some_and(process_is_alive)
+                        && record.idle_timeout_secs.is_some()
+                })
+                .cloned()
+                .collect()
+        };
+        if candidates.is_empty() {
+            state.idle_empty_since.write().await.clear();
+            continue;
+        }
+
+        let mut observed = Vec::new();
+        for record in &candidates {
+            match count_record_players(record).await {
+                Ok(players) => observed.push((
+                    record.id.clone(),
+                    record.run_started_at.unwrap_or(record.updated_at),
+                    record.idle_timeout_secs.unwrap_or(0),
+                    players,
+                )),
+                Err(error) => {
+                    warn!(process_id = %record.id, %error, "failed to count players for idle check");
+                }
+            }
+        }
+
+        let mut expired = Vec::new();
+        {
+            let mut timers = state.idle_empty_since.write().await;
+            let active_ids: HashSet<&str> =
+                candidates.iter().map(|record| record.id.as_str()).collect();
+            timers.retain(|id, _| active_ids.contains(id.as_str()));
+
+            for (id, run_key, timeout, players) in observed {
+                if players > 0 {
+                    timers.remove(&id);
+                    continue;
+                }
+                let since = match timers.get(&id) {
+                    Some(&(key, since)) if key == run_key => since,
+                    _ => {
+                        timers.insert(id.clone(), (run_key, current));
+                        current
+                    }
+                };
+                if current.saturating_sub(since) >= timeout {
+                    timers.remove(&id);
+                    expired.push(id);
+                }
+            }
+        }
+
+        for id in expired {
+            stop_idle_server(&state, &id).await;
+        }
+    }
+}
+
+async fn stop_idle_server(state: &AppState, id: &str) {
+    let mut manager = state.inner.write().await;
+    let Some(record) = manager.processes.get(id).cloned() else {
+        return;
+    };
+    let Some(pid) = record.pid.filter(|pid| process_is_alive(*pid)) else {
+        return;
+    };
+    info!(process_id = %id, "idle timeout reached, stopping empty on-demand server");
+    if let Some(child) = manager.children.get_mut(id) {
+        let _ = send_signal(pid, "TERM");
+        match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                warn!(process_id = %id, %error, "failed to wait for idle server shutdown");
+                let _ = child.kill().await;
+            }
+            Err(_) => {
+                warn!(process_id = %id, "idle server did not stop gracefully, killing");
+                let _ = child.kill().await;
+            }
+        }
+    } else if let Err(error) = terminate(pid).await {
+        warn!(process_id = %id, %error, "failed to stop idle server");
+    }
+}
+
 async fn persist_records(
     state: &AppState,
     records: &HashMap<String, ProcessRecord>,
@@ -2123,6 +2255,15 @@ async fn monitor_udp_traffic(state: AppState) {
     }
 }
 
+struct ClientChannel {
+    backend: Arc<UdpSocket>,
+    last_seen: Instant,
+    relay: tokio::task::JoinHandle<()>,
+}
+
+const CLIENT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const MAX_PROXY_CLIENTS: usize = 64;
+
 async fn run_udp_proxy(state: AppState, server_id: String, public_port: u16, world_id: Option<String>) {
     let bind_addr = format!("0.0.0.0:{}", public_port);
     info!(server_id = %server_id, %bind_addr, "Starting UDP proxy for on-demand server");
@@ -2130,6 +2271,7 @@ async fn run_udp_proxy(state: AppState, server_id: String, public_port: u16, wor
     // Try to bind to the public port
     match UdpSocket::bind(&bind_addr).await {
         Ok(socket) => {
+            let public = Arc::new(socket);
             let server_port = public_port + 10000; // Use offset port for actual server
             let server_addr: SocketAddr = match format!("127.0.0.1:{}", server_port).parse() {
                 Ok(addr) => addr,
@@ -2141,22 +2283,11 @@ async fn run_udp_proxy(state: AppState, server_id: String, public_port: u16, wor
                 }
             };
 
-            // Persistent socket used to talk to the backend server. The server
-            // replies to this socket's address, so we must keep it alive and
-            // read responses back to relay them to the client.
-            let backend = match UdpSocket::bind("0.0.0.0:0").await {
-                Ok(s) => s,
-                Err(e) => {
-                    error!(server_id = %server_id, %e, "Failed to bind backend UDP socket");
-                    let mut proxies = state.udp_proxies.write().await;
-                    proxies.remove(&server_id);
-                    return;
-                }
-            };
-
-            let mut client_addr: Option<SocketAddr> = None;
+            // Each client gets its own backend socket so the game server sees
+            // a distinct source address per player. A relay task per client
+            // forwards server replies back through the public socket.
+            let mut clients: HashMap<SocketAddr, ClientChannel> = HashMap::new();
             let mut client_buf = [0u8; 65535];
-            let mut backend_buf = [0u8; 65535];
             let mut dropping = true;
 
             loop {
@@ -2172,6 +2303,9 @@ async fn run_udp_proxy(state: AppState, server_id: String, public_port: u16, wor
 
                 if should_stop {
                     info!(server_id = %server_id, "Stopping UDP proxy");
+                    for (_, channel) in clients.drain() {
+                        channel.relay.abort();
+                    }
                     let mut proxies = state.udp_proxies.write().await;
                     proxies.remove(&server_id);
                     return;
@@ -2191,73 +2325,101 @@ async fn run_udp_proxy(state: AppState, server_id: String, public_port: u16, wor
                     info!(server_id = %server_id, "Server ready, now forwarding UDP packets");
                 }
 
-                // If server stopped but we were forwarding, go back to dropping
+                // If server stopped but we were forwarding, drop all client
+                // channels — the restarted server has forgotten every session.
                 if !is_ready && !dropping {
                     dropping = true;
                     info!(server_id = %server_id, "Server stopped, dropping UDP packets");
+                    for (_, channel) in clients.drain() {
+                        channel.relay.abort();
+                    }
                 }
 
-                // Wait for either a client packet on the public socket or a
-                // reply from the backend server on the backend socket.
+                // Expire idle clients
+                let now = Instant::now();
+                clients.retain(|_, channel| {
+                    if now.duration_since(channel.last_seen) > CLIENT_IDLE_TIMEOUT {
+                        channel.relay.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+
+                // Wait for a client packet on the public socket
                 let client_recv = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
-                    socket.recv_from(&mut client_buf),
-                );
-                let backend_recv = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    backend.recv_from(&mut backend_buf),
+                    public.recv_from(&mut client_buf),
                 );
 
-                tokio::select! {
-                    client_result = client_recv => {
-                        match client_result {
-                            Ok(Ok((len, src))) => {
-                                client_addr = Some(src);
-                                if dropping {
-                                    // Drop packet and start server if not running
-                                    let needs_start = {
-                                        let manager = state.inner.read().await;
-                                        manager.processes.get(&server_id)
-                                            .map(|r| r.on_demand && !r.pid.is_some_and(process_is_alive))
-                                            .unwrap_or(false)
-                                    };
+                if let Ok(Ok((len, src))) = client_recv.await {
+                    if dropping {
+                        // Drop packet and start server if not running
+                        let pending_start = {
+                            let manager = state.inner.read().await;
+                            manager.processes.get(&server_id).and_then(|r| {
+                                (r.on_demand && !r.pid.is_some_and(process_is_alive))
+                                    .then(|| (r.no_exit, r.idle_timeout_secs))
+                            })
+                        };
 
-                                    if needs_start {
-                                        if let Some(world_id) = &world_id {
-                                            info!(server_id = %server_id, "UDP traffic detected, starting on-demand server");
+                        if let (Some((no_exit, idle_timeout_secs)), Some(world_id)) =
+                            (pending_start, world_id.as_ref())
+                        {
+                            info!(server_id = %server_id, "UDP traffic detected, starting on-demand server");
 
-                                            // Start server on localhost with offset port
-                                            let start_input = StartServer {
-                                                world_id: world_id.clone(),
-                                                game: "blockheads_1".to_string(),
-                                                port: server_port, // Use offset port
-                                                max_players: 32,
-                                                on_demand: true,
-                                            };
+                            // Start server on localhost with offset port
+                            let start_input = StartServer {
+                                world_id: world_id.clone(),
+                                game: "blockheads_1".to_string(),
+                                port: server_port, // Use offset port
+                                max_players: 32,
+                                on_demand: true,
+                                no_exit,
+                                idle_timeout_secs,
+                            };
 
-                                            let _ = start_server_internal(state.clone(), server_id.clone(), start_input).await;
+                            let _ = start_server_internal(state.clone(), server_id.clone(), start_input).await;
+                        }
+                        // Packet is dropped
+                    } else {
+                        // Forward packet to the actual server on localhost via
+                        // this client's dedicated backend socket
+                        if !clients.contains_key(&src) {
+                            if clients.len() >= MAX_PROXY_CLIENTS {
+                                continue;
+                            }
+                            match UdpSocket::bind("0.0.0.0:0").await {
+                                Ok(backend) => {
+                                    let backend = Arc::new(backend);
+                                    let relay_public = Arc::clone(&public);
+                                    let relay_backend = Arc::clone(&backend);
+                                    let relay = tokio::spawn(async move {
+                                        let mut buf = [0u8; 65535];
+                                        loop {
+                                            match relay_backend.recv_from(&mut buf).await {
+                                                Ok((len, _)) => {
+                                                    let _ = relay_public.send_to(&buf[..len], src).await;
+                                                }
+                                                Err(_) => break,
+                                            }
                                         }
-                                    }
-                                    // Packet is dropped
-                                } else {
-                                    // Forward packet to actual server on localhost
-                                    let _ = backend.send_to(&client_buf[..len], server_addr).await;
+                                    });
+                                    clients.insert(src, ClientChannel {
+                                        backend: Arc::clone(&backend),
+                                        last_seen: Instant::now(),
+                                        relay,
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!(server_id = %server_id, %e, "Failed to bind backend UDP socket for client");
+                                    continue;
                                 }
                             }
-                            Ok(Err(e)) => {
-                                warn!(server_id = %server_id, %e, "UDP socket error");
-                            }
-                            Err(_) => {
-                                // Timeout, continue loop
-                            }
                         }
-                    }
-                    backend_result = backend_recv => {
-                        if let Ok(Ok((len, _))) = backend_result {
-                            // Relay the server's reply back to the client
-                            if let Some(dst) = client_addr {
-                                let _ = socket.send_to(&backend_buf[..len], dst).await;
-                            }
+                        if let Some(channel) = clients.get_mut(&src) {
+                            channel.last_seen = Instant::now();
+                            let _ = channel.backend.send_to(&client_buf[..len], server_addr).await;
                         }
                     }
                 }
@@ -2348,6 +2510,8 @@ async fn start_server_internal(state: AppState, id: String, input: StartServer) 
         on_demand: false,
         on_demand_ready: false,
         public_port: 0,
+        no_exit: false,
+        idle_timeout_secs: None,
     });
     
     record.command = state.server_binary.to_string_lossy().into_owned();
@@ -2366,6 +2530,8 @@ async fn start_server_internal(state: AppState, id: String, input: StartServer) 
     record.on_demand = input.on_demand;
     record.on_demand_ready = !input.on_demand;
     record.public_port = input.port; // Store original public port for proxy
+    record.no_exit = input.no_exit;
+    record.idle_timeout_secs = input.idle_timeout_secs;
     record.updated_at = timestamp;
     
     persist_records(&state, &manager.processes).await?;
@@ -2782,6 +2948,8 @@ mod tests {
             port: 30_123,
             max_players: 8,
             on_demand: true,
+            no_exit: false,
+            idle_timeout_secs: None,
         };
         assert_eq!(
             blockheads_server_args(&input),
@@ -2794,6 +2962,33 @@ mod tests {
                 "8",
                 "--save_delay",
                 "3",
+            ]
+        );
+    }
+
+    #[test]
+    fn blockheads_start_args_include_no_exit_when_enabled() {
+        let input = StartServer {
+            world_id: "world123".into(),
+            game: "blockheads_1".into(),
+            port: 30_123,
+            max_players: 8,
+            on_demand: true,
+            no_exit: true,
+            idle_timeout_secs: Some(300),
+        };
+        assert_eq!(
+            blockheads_server_args(&input),
+            [
+                "--load",
+                "world123",
+                "--port",
+                "30123",
+                "--max_players",
+                "8",
+                "--save_delay",
+                "3",
+                "--no-exit",
             ]
         );
     }
