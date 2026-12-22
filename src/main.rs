@@ -1291,7 +1291,10 @@ async fn persist_plugin_overrides(
 
 fn blockheads_server_command(state: &AppState, preload: Option<&str>) -> Command {
     const LD_LINUX: &str = "/lib64/ld-linux-x86-64.so.2";
-    if let Some(list) = preload {
+    // Server output is redirected to log files, so compact_logging would see a
+    // non-TTY stderr and disable colours. Force them on; the dashboard renders
+    // the ANSI codes.
+    let mut command = if let Some(list) = preload {
         if FsPath::new(LD_LINUX).is_file() {
             // Launch through the dynamic linker so plugins only apply to the
             // server process. LD_PRELOAD would leak into child processes
@@ -1309,13 +1312,16 @@ fn blockheads_server_command(state: &AppState, preload: Option<&str>) -> Command
                 .arg("--argv0")
                 .arg(argv0)
                 .arg(&state.server_binary);
-            return command;
+            command
+        } else {
+            let mut command = Command::new(&state.server_binary);
+            command.env("LD_PRELOAD", list);
+            command
         }
-    }
-    let mut command = Command::new(&state.server_binary);
-    if let Some(list) = preload {
-        command.env("LD_PRELOAD", list);
-    }
+    } else {
+        Command::new(&state.server_binary)
+    };
+    command.env("BH_LOG_COLOR", "always");
     command
 }
 
@@ -1356,6 +1362,12 @@ async fn plugin_preload(state: &AppState, server_id: &str) -> Option<String> {
 }
 
 async fn read_log_time_range(path: &FsPath) -> Result<(Option<String>, Option<String>), String> {
+    // CompactLogging lines carry only "HH:MM:SS.mmm"; the log filename supplies
+    // the date so timestamps still sort and display correctly.
+    let file_date = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| NaiveDate::parse_from_str(stem, "%Y-%m-%d").ok());
     let file = fs::File::open(path)
         .await
         .map_err(|error| error.to_string())?;
@@ -1369,7 +1381,9 @@ async fn read_log_time_range(path: &FsPath) -> Result<(Option<String>, Option<St
         .map_err(|error| error.to_string())?
         > 0
     {
-        if let Some(timestamp) = parse_log_timestamp(&String::from_utf8_lossy(&line)) {
+        if let Some(timestamp) =
+            parse_log_timestamp(&String::from_utf8_lossy(&line), file_date)
+        {
             from.get_or_insert_with(|| timestamp.clone());
             till = Some(timestamp);
         }
@@ -1378,18 +1392,28 @@ async fn read_log_time_range(path: &FsPath) -> Result<(Option<String>, Option<St
     Ok((from, till))
 }
 
-fn parse_log_timestamp(line: &str) -> Option<String> {
+fn parse_log_timestamp(line: &str, file_date: Option<NaiveDate>) -> Option<String> {
     let fields: Vec<_> = line.split_whitespace().collect();
-    fields.windows(2).find_map(|pair| {
-        let date = NaiveDate::parse_from_str(pair[0], "%Y-%m-%d").ok()?;
+    for pair in fields.windows(2) {
         let time = pair[1].trim_end_matches("===");
-        let timestamp = NaiveDateTime::parse_from_str(
-            &format!("{} {time}", date.format("%Y-%m-%d")),
-            "%Y-%m-%d %H:%M:%S%.f",
-        )
-        .ok()?;
-        Some(timestamp.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
-    })
+        if let Ok(date) = NaiveDate::parse_from_str(pair[0], "%Y-%m-%d") {
+            if let Ok(timestamp) = NaiveDateTime::parse_from_str(
+                &format!("{} {time}", date.format("%Y-%m-%d")),
+                "%Y-%m-%d %H:%M:%S%.f",
+            ) {
+                return Some(timestamp.format("%Y-%m-%d %H:%M:%S%.3f").to_string());
+            }
+        }
+    }
+    // CompactLogging format: "HH:MM:SS.mmm ..." — combine with the file date.
+    let date = file_date?;
+    let time = fields.first()?;
+    let timestamp = NaiveDateTime::parse_from_str(
+        &format!("{} {time}", date.format("%Y-%m-%d")),
+        "%Y-%m-%d %H:%M:%S%.f",
+    )
+    .ok()?;
+    Some(timestamp.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
 }
 
 async fn server_status(
@@ -1782,19 +1806,26 @@ async fn count_record_players(record: &ProcessRecord) -> Result<usize, String> {
 fn count_active_players(log: &str) -> usize {
     let mut players = HashSet::new();
     for line in log.lines() {
-        let Some((connected, raw_name)) = [
-            (" - Player Connected ", true),
-            (" - Player Disconnected ", false),
+        let lower = line.to_ascii_lowercase();
+        let parsed = [
+            ("player connected:", true),
+            ("player disconnected:", false),
+            (" - player connected ", true),
+            (" - player disconnected ", false),
         ]
         .iter()
         .find_map(|(marker, connected)| {
-            line.to_ascii_lowercase()
-                .find(&marker.to_ascii_lowercase())
+            lower
+                .find(marker)
                 .map(|index| (*connected, &line[index + marker.len()..]))
-        }) else {
+        });
+        let Some((connected, raw_name)) = parsed else {
             continue;
         };
         let name = raw_name
+            .split(" (")
+            .next()
+            .unwrap_or_default()
             .split('|')
             .next()
             .unwrap_or_default()
@@ -2215,7 +2246,9 @@ async fn check_log_for_world_complete(log_path: &PathBuf, run_offset: u64) -> Re
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).await?;
     let content = String::from_utf8_lossy(&bytes);
-    Ok(content.contains("World load complete."))
+    // Older runs log "World load complete." while CompactLogging normalises it
+    // to "World loaded: ..." — accept either readiness marker.
+    Ok(content.contains("World load complete.") || content.contains("World loaded:"))
 }
 
 async fn monitor_udp_traffic(state: AppState) {
@@ -2612,15 +2645,35 @@ fn parse_server_activity_line(line: &str) -> Option<ServerActivity> {
         });
     }
 
-    let timestamp = trimmed.get(..23)?;
+    // Timestamp prefixes seen in the wild:
+    //   "YYYY-MM-DD HH:MM:SS.mmm" (original game output)
+    //   "HH:MM:SS.mmm"          (early CompactLogging format)
+    //   "YYYY-MM-DD HH:MM:SS"   (current CompactLogging format)
+    let first_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let first = &trimmed[..first_end];
+    let timestamp = if NaiveDate::parse_from_str(first, "%Y-%m-%d").is_ok() {
+        let rest = trimmed[first_end..].trim_start();
+        let time_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let time = rest[..time_end].trim_end_matches("===");
+        format!("{first} {time}")
+    } else if first.len() >= 8 && first.as_bytes()[2] == b':' && first.as_bytes()[5] == b':' {
+        first.to_string()
+    } else {
+        trimmed.get(..23)?.to_string()
+    };
     for (marker, kind, action) in [
-        (" - Player Connected ", "player_join", "joined"),
-        (" - Player Disconnected ", "player_leave", "left"),
+        ("player connected:", "player_join", "joined"),
+        (" - player connected ", "player_join", "joined"),
+        ("player disconnected:", "player_leave", "left"),
+        (" - player disconnected ", "player_leave", "left"),
     ] {
-        let Some(start) = trimmed.find(marker) else {
+        let Some(start) = trimmed.to_ascii_lowercase().find(marker) else {
             continue;
         };
         let player_name = trimmed[start + marker.len()..]
+            .split(" (")
+            .next()
+            .unwrap_or_default()
             .split(" | ")
             .next()
             .unwrap_or_default()
@@ -2882,14 +2935,34 @@ mod tests {
     #[test]
     fn parses_timestamps_from_output_and_activity_log_lines() {
         assert_eq!(
-            parse_log_timestamp("2026-10-01 08:09:03.998 blockheads_server171[1:1] Server started"),
+            parse_log_timestamp(
+                "2026-10-01 08:09:03.998 blockheads_server171[1:1] Server started",
+                None
+            ),
             Some("2026-10-01 08:09:03.998".into())
         );
         assert_eq!(
-            parse_log_timestamp("=== Activity server_stopped 2026-10-01 08:09:42.5 ==="),
+            parse_log_timestamp(
+                "=== Activity server_stopped 2026-10-01 08:09:42.5 ===",
+                None
+            ),
             Some("2026-10-01 08:09:42.500".into())
         );
-        assert_eq!(parse_log_timestamp("unrecognized log line"), None);
+        assert_eq!(
+            parse_log_timestamp(
+                "09:38:34.025 [617418] INFO  World loading",
+                NaiveDate::from_ymd_opt(2026, 12, 23)
+            ),
+            Some("2026-12-23 09:38:34.025".into())
+        );
+        assert_eq!(
+            parse_log_timestamp(
+                "2026-12-22 09:38:34 [617418] INFO  World loading",
+                None
+            ),
+            Some("2026-12-22 09:38:34.000".into())
+        );
+        assert_eq!(parse_log_timestamp("unrecognized log line", None), None);
     }
 
     #[tokio::test]
